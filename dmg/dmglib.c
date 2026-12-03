@@ -124,7 +124,7 @@ int buildDmg(AbstractFile* abstractIn, AbstractFile* abstractOut, unsigned int B
 
 	volumeSize = hfsBlocksToBytes(volume, volumeHeader->totalBlocks);
 	/* The Apple partition map stores sector counts in 32 bits. */
-	if(volumeSize / SECTOR_SIZE > UINT32_MAX) {
+	if(volumeSize / SECTOR_SIZE + EXTRA_SIZE + (BlockSize / SECTOR_SIZE / 2) > UINT32_MAX) {
 		fprintf(stderr, "HFS+ volume too large for an Apple partition map (%" PRIu64 " bytes)\n", volumeSize);
 		return FALSE;
 	}
