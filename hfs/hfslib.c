@@ -292,6 +292,10 @@ void removeAllInFolder(HFSCatalogNodeID folderID, Volume* volume, const char* pa
 	}
 }
 
+static int compareNames(const void* a, const void* b) {
+	return strcmp(*(char* const*)a, *(char* const*)b);
+}
+
 void addAllInFolder(HFSCatalogNodeID folderID, Volume* volume, const char* parentName) {
 	addAllInFolderWithPolicies(folderID, volume, parentName, kIncomingSymlinksTraverse, TRUE);
 }
@@ -318,21 +322,41 @@ void addAllInFolderWithPolicies(
 		"info: addAllInFolderWithPolicies: running in %s with symlink policy %d and permission setting %d\n",
 		cwd, symlinkPolicy, assignSpecialPermissions);
 
+	/* Add entries in byte-wise name order rather than readdir order, so
+	 * that the image layout does not depend on the host filesystem. */
+	size_t nNames = 0;
+	size_t namesCap = 16;
+	char** names = malloc(namesCap * sizeof(char*));
+	ASSERT(names, "addAllInFolder: malloc failed");
 	for (struct dirent* ent = readdir(dir); ent; ent = readdir(dir)) {
 		/* Skip `.` and `..` */
 		if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) {
 			continue;
 		}
-		nChars = strlen(ent->d_name);
+		if (nNames == namesCap) {
+			namesCap *= 2;
+			names = realloc(names, namesCap * sizeof(char*));
+			ASSERT(names, "addAllInFolder: realloc failed");
+		}
+		names[nNames] = strdup(ent->d_name);
+		ASSERT(names[nNames], "addAllInFolder: strdup failed");
+		nNames++;
+	}
+	closedir(dir);
+	qsort(names, nNames, sizeof(char*), compareNames);
+
+	for (size_t i = 0; i < nNames; i++) {
+		const char* entName = names[i];
+		nChars = strlen(entName);
 		ASSERT(nChars < componentBufSz, "addAllInFolder: assembled path too long");
-		memcpy(pathComponent, ent->d_name, nChars+1);
+		memcpy(pathComponent, entName, nChars+1);
 		size_t pathLen = strlen(fullName);
 
 		/* Look for an existing item to overwrite. */
 		HFSCatalogNodeID cnid = 0;
 		for (CatalogRecordList* nextEntry = theList; nextEntry; nextEntry = nextEntry->next) {
 			char* name = unicodeToAscii(&nextEntry->name);
-			if(strcmp(name, ent->d_name) == 0) {
+			if(strcmp(name, entName) == 0) {
 				HFSPlusCatalogFolder* recordAsFolder = tryCatalogRecordAsFolder(nextEntry->record);
 				if (recordAsFolder) {
 					cnid = recordAsFolder->folderID;
@@ -347,14 +371,14 @@ void addAllInFolderWithPolicies(
 			free(name);
 		}
 		struct stat st;
-		ASSERT(lstat(ent->d_name, &st) == 0, "addAllInFolder: lstat failed");
+		ASSERT(lstat(entName, &st) == 0, "addAllInFolder: lstat failed");
 		if (S_ISLNK(st.st_mode)) {
 			ASSERT(symlinkPolicy != kIncomingSymlinksFail,
 					"addAllInFolder: found a symlink when symlink policy is \"fail\"");
 			if (symlinkPolicy == kIncomingSymlinksCloneLink) {
 				char linkbuf[1024];
 				linkbuf[0] = '\0';
-				ssize_t zloc = readlink(ent->d_name, linkbuf, 1024);
+				ssize_t zloc = readlink(entName, linkbuf, 1024);
 				ASSERT(zloc >= 0, "addAllInFolder: readlink failed");
 				ASSERT(zloc < 1024, "addAllInFolder: readlink overwrote");
 				/* readlink doesn't add a null terminator; we have to do it.*/
@@ -363,7 +387,7 @@ void addAllInFolderWithPolicies(
 				    "addAllInFolder: makesymlink failed");
 				continue;
 			} else if (symlinkPolicy == kIncomingSymlinksTraverse) {
-				ASSERT(stat(ent->d_name, &st) == 0, "addallInFolder: stat failed");
+				ASSERT(stat(entName, &st) == 0, "addallInFolder: stat failed");
 				/* Continue processing, using the stat record from the link target. */
 			} else {
 				ASSERT(0, "addAllInFolder: unrecognized symlink policy");
@@ -384,7 +408,7 @@ void addAllInFolderWithPolicies(
 			chmodFile(fullName, (int)st.st_mode, volume);
 			printf("Setting permissions to %06o for %s\n", st.st_mode, fullName);
 			/* Recurse */
-			ASSERT(chdir(ent->d_name) == 0, "chdir");
+			ASSERT(chdir(entName) == 0, "chdir");
 			addAllInFolderWithPolicies(cnid, volume, fullName, symlinkPolicy, assignSpecialPermissions);
 			ASSERT(chdir(cwd) == 0, "chdir");
 		} else if (S_ISREG(st.st_mode)) {
@@ -392,7 +416,7 @@ void addAllInFolderWithPolicies(
 			if(cnid == 0) {
 				cnid = newFile(fullName, volume);
 			}
-			AbstractFile* file = createAbstractFileFromFile(fopen(ent->d_name, "rb"));
+			AbstractFile* file = createAbstractFileFromFile(fopen(entName, "rb"));
 			ASSERT(file != NULL, "fopen");
 			HFSPlusCatalogFile* outFile = (HFSPlusCatalogFile*)getRecordByCNID(cnid, volume);
 			writeToHFSFile(outFile, file, volume);
@@ -408,12 +432,12 @@ void addAllInFolderWithPolicies(
 					char testBuffer[1024];
 					testBuffer[0] = '\0';
 					strcpy(testBuffer, "/Applications/");
-					strcat(testBuffer, ent->d_name);
+					strcat(testBuffer, entName);
 					strcat(testBuffer, ".app/");
-					strcat(testBuffer, ent->d_name);
+					strcat(testBuffer, entName);
 					if(strcmp(testBuffer, fullName) == 0) {
-						if(strcmp(ent->d_name, "Installer") == 0
-						|| strcmp(ent->d_name, "BootNeuter") == 0
+						if(strcmp(entName, "Installer") == 0
+						|| strcmp(entName, "BootNeuter") == 0
 						) {
 							printf("Giving setuid permissions to %s...\n", fullName); fflush(stdout);
 							chmodFile(fullName, 04755, volume);
@@ -439,9 +463,12 @@ void addAllInFolderWithPolicies(
 		} else {
 			ASSERT(0, "addAllInFolder: cannot handle special file objects");
 		}  /* if (S_IS<something>(st.st_mode) */
-	}  /* for (... ent = readdir(dir)) */
+	}  /* for (... i < nNames) */
 
-	closedir(dir);
+	for (size_t i = 0; i < nNames; i++) {
+		free(names[i]);
+	}
+	free(names);
 
 	releaseCatalogRecordList(theList);
 }
